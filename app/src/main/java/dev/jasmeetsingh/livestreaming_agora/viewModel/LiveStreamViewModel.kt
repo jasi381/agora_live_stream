@@ -25,6 +25,7 @@ data class LiveStreamUiState(
     val isMicMuted: Boolean = false,
     val isCameraOff: Boolean = false,
     val remoteUsers: Set<Int> = emptySet(),
+    val remoteVideoMuted: Set<Int> = emptySet(),
     val errorMessage: String? = null
 )
 
@@ -71,6 +72,17 @@ class LiveStreamViewModel @Inject constructor(
                         _uiState.value = _uiState.value.copy(
                             remoteUsers = _uiState.value.remoteUsers - event.uid
                         )
+                    }
+                    is AgoraEvent.RemoteVideoMuted -> {
+                        Log.d("LiveStreamVM", "Remote video muted: uid=${event.uid}, muted=${event.muted}")
+                        val current = _uiState.value.remoteVideoMuted
+                        _uiState.value = _uiState.value.copy(
+                            remoteVideoMuted = if (event.muted) current + event.uid else current - event.uid
+                        )
+                        // For audience: pause/resume recording frames when broadcaster toggles camera
+                        if (!_uiState.value.isBroadcaster) {
+                            frameRecorder.setVideoPaused(event.muted)
+                        }
                     }
                     is AgoraEvent.Error -> {
                         Log.e("LiveStreamVM", "Agora error: ${event.code} - ${event.message}")
@@ -146,6 +158,7 @@ class LiveStreamViewModel @Inject constructor(
     fun toggleCamera() {
         val newState = !_uiState.value.isCameraOff
         agoraManager.toggleCamera(newState)
+        frameRecorder.setVideoPaused(newState)
         _uiState.value = _uiState.value.copy(isCameraOff = newState)
     }
 
@@ -158,13 +171,13 @@ class LiveStreamViewModel @Inject constructor(
 
         if (frameRecorder.state.value is RecordingState.Recording) {
             // Stop recording
-            frameRecorder.stopRecording(engine) { encFileName ->
+            frameRecorder.stopRecording(engine) { encFileName, durationMs ->
                 if (encFileName != null) {
                     viewModelScope.launch {
                         recordingRepository.saveRecording(
                             fileName = encFileName,
                             channelName = _uiState.value.channelName,
-                            durationMs = recordingDurationMs.value
+                            durationMs = durationMs
                         )
                     }
                 }
@@ -178,13 +191,13 @@ class LiveStreamViewModel @Inject constructor(
     fun leaveChannel() {
         val engine = agoraManager.getEngine()
         if (engine != null && frameRecorder.state.value is RecordingState.Recording) {
-            frameRecorder.stopRecording(engine) { encFileName ->
+            frameRecorder.stopRecording(engine) { encFileName, durationMs ->
                 if (encFileName != null) {
                     viewModelScope.launch {
                         recordingRepository.saveRecording(
                             fileName = encFileName,
                             channelName = _uiState.value.channelName,
-                            durationMs = recordingDurationMs.value
+                            durationMs = durationMs
                         )
                     }
                 }

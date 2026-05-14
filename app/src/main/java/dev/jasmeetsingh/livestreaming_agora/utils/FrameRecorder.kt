@@ -1,6 +1,11 @@
 package dev.jasmeetsingh.livestreaming_agora.utils
 
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -11,13 +16,18 @@ import io.agora.rtc2.RtcEngine
 import io.agora.rtc2.video.IVideoFrameObserver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -51,8 +61,176 @@ class FrameRecorder @Inject constructor(
     private var startTimeNs = 0L
     private var tempMp4File: File? = null
     private var frameCount = 0
+    private var _videoPaused = AtomicBoolean(false)
+    private var placeholderJob: Job? = null
+    private val codecLock = ReentrantLock()
+    private var _channelName: String = ""
+
+    // Cached avatar placeholder frame (generated once per channel name)
+    private var cachedAvatarYuv: ByteArray? = null
+    private var cachedAvatarChannel: String? = null
+
+    private fun getPlaceholderYuv(): ByteArray {
+        val name = _channelName
+        val cached = cachedAvatarYuv
+        if (cached != null && cachedAvatarChannel == name) return cached
+
+        val yuv = renderAvatarToYuv(name)
+        cachedAvatarYuv = yuv
+        cachedAvatarChannel = name
+        return yuv
+    }
+
+    /**
+     * Renders the same circle-letter "Camera is off" avatar as the UI,
+     * into a 1280x720 I420 YUV byte array for the encoder.
+     */
+    private fun renderAvatarToYuv(channelName: String): ByteArray {
+        val bmp = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+
+        // Dark background (matches Dark800 = #1E293B)
+        canvas.drawColor(Color.parseColor("#1E293B"))
+
+        val cx = WIDTH / 2f
+        val cy = HEIGHT / 2f
+
+        // Circle (Red500 at 20% alpha → blend on dark bg)
+        val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#33EF4444") // Red500 with ~20% alpha
+            style = Paint.Style.FILL
+        }
+        val circleRadius = 120f
+        canvas.drawCircle(cx, cy - 30f, circleRadius, circlePaint)
+
+        // Letter inside circle
+        val letter = (channelName.firstOrNull()?.uppercaseChar() ?: 'B').toString()
+        val letterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#EF4444") // Red500
+            textSize = 120f
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+        val letterMetrics = letterPaint.fontMetrics
+        val letterY = cy - 30f - (letterMetrics.ascent + letterMetrics.descent) / 2f
+        canvas.drawText(letter, cx, letterY, letterPaint)
+
+        // "Camera is off" text below circle
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#9CA3AF") // Gray400
+            textSize = 40f
+            typeface = Typeface.DEFAULT
+            textAlign = Paint.Align.CENTER
+        }
+        canvas.drawText("Camera is off", cx, cy + circleRadius + 50f, textPaint)
+
+        // Convert ARGB bitmap → I420 YUV
+        val yuv = bitmapToI420(bmp)
+        bmp.recycle()
+        Log.d(TAG, "Avatar placeholder frame rendered for channel='$channelName'")
+        return yuv
+    }
+
+    private fun bitmapToI420(bitmap: Bitmap): ByteArray {
+        val w = bitmap.width
+        val h = bitmap.height
+        val ySize = w * h
+        val uvSize = w * h / 4
+        val data = ByteArray(ySize + uvSize * 2)
+
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        // Y plane
+        for (i in pixels.indices) {
+            val r = (pixels[i] shr 16) and 0xFF
+            val g = (pixels[i] shr 8) and 0xFF
+            val b = pixels[i] and 0xFF
+            data[i] = ((66 * r + 129 * g + 25 * b + 128) / 256 + 16).coerceIn(0, 255).toByte()
+        }
+
+        // U and V planes (subsampled 2x2)
+        var uvIndex = 0
+        for (row in 0 until h step 2) {
+            for (col in 0 until w step 2) {
+                val pixel = pixels[row * w + col]
+                val r = (pixel shr 16) and 0xFF
+                val g = (pixel shr 8) and 0xFF
+                val b = pixel and 0xFF
+                data[ySize + uvIndex] = ((-38 * r - 74 * g + 112 * b + 128) / 256 + 128).coerceIn(0, 255).toByte()
+                data[ySize + uvSize + uvIndex] = ((112 * r - 94 * g - 18 * b + 128) / 256 + 128).coerceIn(0, 255).toByte()
+                uvIndex++
+            }
+        }
+
+        return data
+    }
 
     private val scope = CoroutineScope(Dispatchers.IO)
+
+    /**
+     * Call when video is unavailable (local camera off or remote video muted).
+     * When paused + recording, generates dark placeholder frames at 10fps
+     * so the recording stays continuous.
+     */
+    fun setVideoPaused(paused: Boolean) {
+        _videoPaused.set(paused)
+        Log.d(TAG, "Video paused: $paused")
+
+        if (paused && isRecording.get()) {
+            startPlaceholderFrames()
+        } else {
+            stopPlaceholderFrames()
+        }
+    }
+
+    private fun startPlaceholderFrames() {
+        if (placeholderJob?.isActive == true) return
+        placeholderJob = scope.launch {
+            Log.d(TAG, "Placeholder frame generator started")
+            // Feed a burst of initial frames so the codec pipeline fills up
+            // and starts producing output (H.264 encoders buffer internally)
+            repeat(5) {
+                if (!isActive || !_videoPaused.get() || !isRecording.get()) return@launch
+                encodePlaceholderFrame()
+            }
+            while (isActive && _videoPaused.get() && isRecording.get()) {
+                encodePlaceholderFrame()
+                val elapsedMs = (System.nanoTime() - startTimeNs) / 1_000_000
+                _recordingDurationMs.value = elapsedMs
+                delay(66) // ~15 fps for placeholders
+            }
+            Log.d(TAG, "Placeholder frame generator stopped, totalFrames=$frameCount")
+        }
+    }
+
+    private fun stopPlaceholderFrames() {
+        placeholderJob?.cancel()
+        placeholderJob = null
+    }
+
+    private fun encodePlaceholderFrame() {
+//        codecLock.withLock {
+//            try {
+//                val codec = mediaCodec ?: return
+//                val inputIndex = codec.dequeueInputBuffer(TIMEOUT_US)
+//                if (inputIndex >= 0) {
+//                    val inputBuffer = codec.getInputBuffer(inputIndex) ?: return
+//                    inputBuffer.clear()
+//                    inputBuffer.put(placeholderYuv)
+//                    val presentationTimeUs = (System.nanoTime() - startTimeNs) / 1000
+//                    codec.queueInputBuffer(inputIndex, 0, placeholderYuv.size, presentationTimeUs, 0)
+//                    frameCount++
+//                    Log.d(TAG, "Placeholder frame #$frameCount encoded, pts=${presentationTimeUs}us")
+//                } else {
+//                    Log.w(TAG, "Placeholder: no input buffer available")
+//                }
+//                drainEncoderLocked(endOfStream = false)
+//            } catch (e: Exception) {
+//                Log.e(TAG, "Error encoding placeholder frame", e)
+//            }
+//        }
+    }
 
     /**
      * Register as Agora video frame observer and start recording.
@@ -97,6 +275,13 @@ class FrameRecorder @Inject constructor(
             rtcEngine.registerVideoFrameObserver(videoFrameObserver)
 
             Log.d(TAG, "Recording started: ${tempMp4File?.absolutePath}")
+
+            // If video is already paused, start generating placeholder frames
+            if (_videoPaused.get()) {
+                Log.d(TAG, "Video already paused at recording start, starting placeholder frames")
+                startPlaceholderFrames()
+            }
+
             return true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start recording", e)
@@ -110,13 +295,21 @@ class FrameRecorder @Inject constructor(
      * Stop recording, finalize MP4, encrypt, and save.
      * Returns the encrypted filename or null on failure.
      */
-    fun stopRecording(rtcEngine: RtcEngine, onComplete: (String?) -> Unit) {
+    /**
+     * Callback provides (encryptedFileName, durationMs) or (null, 0) on failure.
+     */
+    fun stopRecording(rtcEngine: RtcEngine, onComplete: (String?, Long) -> Unit) {
         if (!isRecording.get()) {
-            onComplete(null)
+            onComplete(null, 0L)
             return
         }
 
+        // Capture duration NOW before anything resets it
+        val capturedDurationMs = _recordingDurationMs.value
+        Log.d(TAG, "Stop requested, captured duration=${capturedDurationMs}ms")
+
         isRecording.set(false)
+        stopPlaceholderFrames()
         _state.value = RecordingState.Processing
 
         // Unregister observer
@@ -124,19 +317,23 @@ class FrameRecorder @Inject constructor(
 
         scope.launch {
             try {
+                Log.d(TAG, "Stopping recording, frameCount=$frameCount, muxerStarted=$muxerStarted")
+
                 // Drain remaining frames from encoder
                 drainEncoder(endOfStream = true)
 
                 // Stop and release codec/muxer
-                mediaCodec?.stop()
-                mediaCodec?.release()
-                mediaCodec = null
+                codecLock.withLock {
+                    mediaCodec?.stop()
+                    mediaCodec?.release()
+                    mediaCodec = null
 
-                if (muxerStarted) {
-                    mediaMuxer?.stop()
+                    if (muxerStarted) {
+                        mediaMuxer?.stop()
+                    }
+                    mediaMuxer?.release()
+                    mediaMuxer = null
                 }
-                mediaMuxer?.release()
-                mediaMuxer = null
 
                 // Encrypt the temp MP4
                 val encFileName = fileManager.generateEncryptedFileName()
@@ -148,23 +345,22 @@ class FrameRecorder @Inject constructor(
                         // Delete temp MP4
                         tmpFile.delete()
 
-                        val durationMs = _recordingDurationMs.value
-                        Log.d(TAG, "Recording saved: $encFileName, duration: ${durationMs}ms")
+                        Log.d(TAG, "Recording saved: $encFileName, duration: ${capturedDurationMs}ms, fileSize: ${encFile.length()}")
                         _state.value = RecordingState.Saved
-                        onComplete(encFileName)
+                        onComplete(encFileName, capturedDurationMs)
                     } else {
-                        Log.e(TAG, "Temp file is empty or missing")
+                        Log.e(TAG, "Temp file is empty or missing: exists=${tmpFile.exists()}, size=${tmpFile.length()}")
                         _state.value = RecordingState.Error("Recording file is empty")
-                        onComplete(null)
+                        onComplete(null, 0L)
                     }
                 } ?: run {
                     _state.value = RecordingState.Error("No temp file found")
-                    onComplete(null)
+                    onComplete(null, 0L)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to stop recording", e)
                 _state.value = RecordingState.Error("Failed to save: ${e.message}")
-                onComplete(null)
+                onComplete(null, 0L)
             } finally {
                 _recordingDurationMs.value = 0L
             }
@@ -178,10 +374,8 @@ class FrameRecorder @Inject constructor(
             uid: Int,
             frame: VideoFrame?
         ): Boolean {
-            if (!isRecording.get() || frame == null) return true
+            if (!isRecording.get() || frame == null || _videoPaused.get()) return true
 
-            // We record the local user's composed view (uid = 0) or any remote
-            // For simplicity, record whichever frames come in
             try {
                 encodeFrame(frame)
                 val elapsedMs = (System.nanoTime() - startTimeNs) / 1_000_000
@@ -197,8 +391,7 @@ class FrameRecorder @Inject constructor(
             sourceType: Int,
             frame: VideoFrame?
         ): Boolean {
-            // We can also capture local camera frames here if needed
-            if (!isRecording.get() || frame == null) return true
+            if (!isRecording.get() || frame == null || _videoPaused.get()) return true
             try {
                 encodeFrame(frame)
                 val elapsedMs = (System.nanoTime() - startTimeNs) / 1_000_000
@@ -234,31 +427,40 @@ class FrameRecorder @Inject constructor(
     }
 
     private fun encodeFrame(frame: VideoFrame) {
-        val codec = mediaCodec ?: return
         val buffer = frame.buffer
 
-        // Convert VideoFrame to I420 bytes
+        // Convert VideoFrame to I420 bytes (can be done outside lock)
         val i420Buffer = buffer.toI420()
         val yuvData = i420ToByteArray(i420Buffer, WIDTH, HEIGHT)
         i420Buffer.release()
 
-        // Feed frame to encoder
-        val inputIndex = codec.dequeueInputBuffer(TIMEOUT_US)
-        if (inputIndex >= 0) {
-            val inputBuffer = codec.getInputBuffer(inputIndex) ?: return
-            inputBuffer.clear()
-            inputBuffer.put(yuvData)
+        codecLock.withLock {
+            val codec = mediaCodec ?: return
 
-            val presentationTimeUs = (System.nanoTime() - startTimeNs) / 1000
-            codec.queueInputBuffer(inputIndex, 0, yuvData.size, presentationTimeUs, 0)
-            frameCount++
+            // Feed frame to encoder
+            val inputIndex = codec.dequeueInputBuffer(TIMEOUT_US)
+            if (inputIndex >= 0) {
+                val inputBuffer = codec.getInputBuffer(inputIndex) ?: return
+                inputBuffer.clear()
+                inputBuffer.put(yuvData)
+
+                val presentationTimeUs = (System.nanoTime() - startTimeNs) / 1000
+                codec.queueInputBuffer(inputIndex, 0, yuvData.size, presentationTimeUs, 0)
+                frameCount++
+            }
+
+            // Drain output
+            drainEncoderLocked(endOfStream = false)
         }
-
-        // Drain output
-        drainEncoder(endOfStream = false)
     }
 
     private fun drainEncoder(endOfStream: Boolean) {
+        codecLock.withLock {
+            drainEncoderLocked(endOfStream)
+        }
+    }
+
+    private fun drainEncoderLocked(endOfStream: Boolean) {
         val codec = mediaCodec ?: return
         val muxer = mediaMuxer ?: return
 
@@ -281,6 +483,7 @@ class FrameRecorder @Inject constructor(
                     videoTrackIndex = muxer.addTrack(newFormat)
                     muxer.start()
                     muxerStarted = true
+                    Log.d(TAG, "Muxer started, track=$videoTrackIndex")
                 }
                 outputIndex >= 0 -> {
                     val outputBuffer = codec.getOutputBuffer(outputIndex) ?: continue

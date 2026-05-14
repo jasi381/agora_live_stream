@@ -23,6 +23,7 @@ import javax.inject.Singleton
 sealed class AgoraEvent {
     data class UserJoined(val uid: Int) : AgoraEvent()
     data class UserOffline(val uid: Int) : AgoraEvent()
+    data class RemoteVideoMuted(val uid: Int, val muted: Boolean) : AgoraEvent()
     data object JoinedChannel : AgoraEvent()
     data class Error(val code: Int, val message: String) : AgoraEvent()
 }
@@ -64,6 +65,17 @@ class AgoraManager @Inject constructor(
             val msg = RtcEngine.getErrorDescription(err)
             Log.e(TAG, "onError: code=$err, msg=$msg")
             _events.tryEmit(AgoraEvent.Error(err, msg))
+        }
+
+        override fun onRemoteVideoStateChanged(uid: Int, state: Int, reason: Int, elapsed: Int) {
+            Log.d(TAG, "onRemoteVideoStateChanged: uid=$uid, state=$state, reason=$reason")
+            // state 0 = stopped, reason 5 = remote user muted
+            // state 2 = decoding, reason 6 = remote user unmuted
+            val muted = state == 0 && reason == 5
+            val unmuted = state == 2 && reason == 6
+            if (muted || unmuted) {
+                _events.tryEmit(AgoraEvent.RemoteVideoMuted(uid, muted))
+            }
         }
 
         override fun onFirstRemoteVideoFrame(uid: Int, width: Int, height: Int, elapsed: Int) {

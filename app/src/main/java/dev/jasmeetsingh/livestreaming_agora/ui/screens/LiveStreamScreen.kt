@@ -121,14 +121,26 @@ fun LiveStreamScreen(
             ) {
                 if (isBroadcaster) {
                     // Broadcaster: show local video full screen
-                    AgoraVideoView(
-                        modifier = Modifier.fillMaxSize(),
-                        onSurfaceViewCreated = { surfaceView ->
-                            // Pass surface to VM — it handles setupLocalVideo + joinChannel
-                            // regardless of whether engine is initialized yet
-                            viewModel.onLocalVideoReady(surfaceView)
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        AgoraVideoView(
+                            modifier = Modifier.fillMaxSize(),
+                            onSurfaceViewCreated = { surfaceView ->
+                                viewModel.onLocalVideoReady(surfaceView)
+                            }
+                        )
+
+                        // Overlay avatar when broadcaster turns their own camera off
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = uiState.isCameraOff,
+                            enter = fadeIn(),
+                            exit = fadeOut()
+                        ) {
+                            CameraOffAvatar(
+                                channelName = channelName,
+                                modifier = Modifier.fillMaxSize()
+                            )
                         }
-                    )
+                    }
 
                     // Show first remote user as PiP (if any)
                     val firstRemoteUser = remoteUsers.firstOrNull()
@@ -151,17 +163,36 @@ fun LiveStreamScreen(
                 } else {
                     // Audience: show remote broadcaster
                     val broadcasterUid = remoteUsers.firstOrNull()
+                    val isBroadcasterVideoMuted = broadcasterUid != null &&
+                            broadcasterUid in uiState.remoteVideoMuted
+
                     if (broadcasterUid != null) {
-                        key(broadcasterUid) {
-                            AgoraVideoView(
-                                modifier = Modifier.fillMaxSize(),
-                                onSurfaceViewCreated = { surfaceView ->
-                                    viewModel.agoraManager.setupRemoteVideo(
-                                        surfaceView,
-                                        broadcasterUid
-                                    )
-                                }
-                            )
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            // Always keep the video view alive so we don't
+                            // need to re-setup when camera toggles back on
+                            key(broadcasterUid) {
+                                AgoraVideoView(
+                                    modifier = Modifier.fillMaxSize(),
+                                    onSurfaceViewCreated = { surfaceView ->
+                                        viewModel.agoraManager.setupRemoteVideo(
+                                            surfaceView,
+                                            broadcasterUid
+                                        )
+                                    }
+                                )
+                            }
+
+                            // Overlay avatar when broadcaster turns camera off
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = isBroadcasterVideoMuted,
+                                enter = fadeIn(),
+                                exit = fadeOut()
+                            ) {
+                                CameraOffAvatar(
+                                    channelName = channelName,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
                         }
                     } else {
                         // Waiting for broadcaster
@@ -429,6 +460,46 @@ private fun ControlButton(
             color = Gray400,
             fontSize = 10.sp
         )
+    }
+}
+
+@Composable
+private fun CameraOffAvatar(
+    channelName: String,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Dark800),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Circle with first letter of channel name
+            val letter = channelName.firstOrNull()?.uppercaseChar() ?: 'B'
+            Box(
+                modifier = Modifier
+                    .size(96.dp)
+                    .clip(CircleShape)
+                    .background(Red500.copy(alpha = 0.2f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = letter.toString(),
+                    style = MaterialTheme.typography.displayMedium,
+                    color = Red500,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Text(
+                text = "Camera is off",
+                style = MaterialTheme.typography.titleMedium,
+                color = Gray400
+            )
+        }
     }
 }
 
